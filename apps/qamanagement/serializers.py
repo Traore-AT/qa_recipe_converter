@@ -79,7 +79,7 @@ class UseCaseAssignmentSerializer(serializers.ModelSerializer):
                   'jira_ticket', 'description', 'preconditions', 'steps', 'expected_results', 'observed_results', 'jira_url',
                   'case_number', 'sprint', 'assigned_to', 'assigned_to_user', 'assigned_by',
                   'assigned_by_user', 'assigned_at', 'status', 'defects', 'open_defects_count', 'is_regression',
-                  'carried_from_name', 'other_sprints', 'non_regression_defects']
+                  'carried_from_name', 'other_sprints', 'non_regression_defects', 'labels']
         read_only_fields = ['id', 'assigned_by', 'assigned_at', 'status']
 
     status             = serializers.CharField(source='effective_status', read_only=True)
@@ -89,6 +89,12 @@ class UseCaseAssignmentSerializer(serializers.ModelSerializer):
     carried_from_name  = serializers.CharField(source='carried_from.name', read_only=True, default=None)
     other_sprints      = serializers.SerializerMethodField()
     non_regression_defects = serializers.SerializerMethodField()
+    labels             = serializers.SerializerMethodField()
+
+    def get_labels(self, obj):
+        """Étiquettes du cas dans ce sprint (« Bug » renvoie l'anomalie qu'elle alimente)."""
+        from .labels import label_summary
+        return [label_summary(label) for label in obj.use_case.labels.all() if label.sprint_id == obj.sprint_id]
 
     def get_non_regression_defects(self, obj):
         """Anomalies d'autres sprints, sur le même ticket Jira, que ce cas vérifie dans son sprint."""
@@ -277,10 +283,13 @@ class DefectSerializer(serializers.ModelSerializer):
     jira_url          = serializers.SerializerMethodField()
     jira_tickets      = serializers.SerializerMethodField()
     linked_sprints    = serializers.SerializerMethodField()
+    origin_label      = serializers.CharField(source='get_origin_display', read_only=True)
+    bug_labels        = serializers.SerializerMethodField()
 
     class Meta:
         model = Defect
-        fields = ['id', 'ticket_number', 'sprint', 'sprint_name', 'linked_sprints', 'jira_tickets',
+        fields = ['id', 'ticket_number', 'origin', 'origin_label', 'bug_labels',
+                  'sprint', 'sprint_name', 'linked_sprints', 'jira_tickets',
                   'use_case', 'use_case_detail',
                   'related_use_cases', 'related_cases', 'project', 'title', 'description',
                   'severity', 'priority', 'status',
@@ -309,6 +318,13 @@ class DefectSerializer(serializers.ModelSerializer):
     def get_jira_tickets(self, obj):
         """Tickets Jira (stories) couverts par l'anomalie, via ses cas de test."""
         return sorted(traceability.defect_keys(obj))
+
+    def get_bug_labels(self, obj):
+        """Cas étiquetés « Bug » qui alimentent l'anomalie, avec leur sprint."""
+        return [{'id': str(label.id), 'case_number': label.use_case.case_number,
+                 'jira_ticket': label.use_case.jira_ticket, 'sprint': str(label.sprint_id),
+                 'sprint_name': label.sprint.name}
+                for label in obj.case_labels.all()]
 
     def get_linked_sprints(self, obj):
         """Sprints auxquels l'anomalie appartient (détection, même ticket Jira, manuel)."""

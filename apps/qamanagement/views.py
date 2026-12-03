@@ -19,7 +19,7 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 
 from .models import (
     Sprint, UseCaseAssignment, UseCaseExecution, Defect, WeeklyReport, ActivityLog,
-    UseCaseComment, UseCaseScreenshot, CASE_STATUSES,
+    UseCaseComment, UseCaseScreenshot, CASE_STATUSES, CaseLabel,
 )
 from .services import (
     assign_cases, assignable_members, cases_planned_elsewhere, record_defect_changes, resolve_assignee,
@@ -67,7 +67,7 @@ def _assignments(**filters):
     return UseCaseAssignment.objects.filter(**filters).select_related(
         'use_case', 'sprint', 'assigned_to__user', 'assigned_by', 'carried_from',
     ).prefetch_related('use_case__defects', 'use_case__related_defects', 'use_case__executions',
-                       'use_case__assignments__sprint')
+                       'use_case__assignments__sprint', 'use_case__labels__defect')
 
 
 def _bad_request(field, message):
@@ -319,6 +319,54 @@ class SprintCaseDetailView(APIView):
                 job.use_cases_count = job.use_cases.count()
                 job.save(update_fields=['use_cases_count'])
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class SprintCaseLabelView(APIView):
+    """
+    Étiquettes d'un cas dans un sprint. POST {kind, note?, severity?, defect?} pose l'étiquette ;
+    « bug » crée l'anomalie du ticket Jira (ou y rattache le cas). DELETE …/labels/<id>/ la retire.
+    """
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def _ticket(self, request, slug, project_slug, sprint_id, ticket_id):
+        _, project = _get_team_and_project(slug, project_slug, request.user)
+        _require_write(request.user, project)
+        sprint = get_object_or_404(Sprint, id=sprint_id, project=project)
+        return project, sprint, _sprint_assignment(sprint, ticket_id)
+
+    def _response(self, request, assignment, code=status.HTTP_200_OK, **extra):
+        assignment = _assignments(pk=assignment.pk).get()
+        return Response({'assignment': UseCaseAssignmentSerializer(assignment, context={'request': request}).data,
+                         **extra}, status=code)
+
+    def post(self, request, slug, project_slug, sprint_id, ticket_id):
+        from .labels import LabelError, add_label, label_summary
+        project, sprint, assignment = self._ticket(request, slug, project_slug, sprint_id, ticket_id)
+        severity = request.data.get('severity') or None
+        if severity and severity not in Defect.Severity.values:
+            return Response({'severity': ['Sévérité inconnue.']}, status=status.HTTP_400_BAD_REQUEST)
+        defect = None
+        if request.data.get('defect'):
+            defect = get_object_or_404(Defect, id=_uuid_or_400(request.data['defect'], 'defect'), project=project)
+        try:
+            label, created = add_label(assignment.use_case, sprint, request.data.get('kind', ''), request.user,
+                                       note=str(request.data.get('note') or ''), severity=severity, defect=defect)
+        except LabelError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return self._response(request, assignment, status.HTTP_201_CREATED, label=label_summary(label),
+                              defect_created=created)
+
+    def delete(self, request, slug, project_slug, sprint_id, ticket_id, label_id):
+        from .labels import LabelError, remove_label
+        project, sprint, assignment = self._ticket(request, slug, project_slug, sprint_id, ticket_id)
+        label = get_object_or_404(CaseLabel.objects.select_related('defect', 'use_case__project', 'sprint'),
+                                  id=label_id, sprint=sprint, use_case=assignment.use_case)
+        try:
+            outcome = remove_label(label, request.user)
+        except LabelError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return self._response(request, assignment, defect_outcome=outcome)
 
 
 class SprintCaseCommentListCreateView(APIView):
@@ -613,7 +661,8 @@ class UseCaseCommentListCreateView(APIView):
 def _defects(project):
     return Defect.objects.filter(project=project).select_related(
         'reported_by', 'assigned_to', 'use_case', 'sprint', 'regression_of',
-    ).prefetch_related('related_use_cases', 'comments', 'sprint_links__sprint')
+    ).prefetch_related('related_use_cases', 'comments', 'sprint_links__sprint',
+                       'case_labels__use_case', 'case_labels__sprint')
 
 
 def _flag(value):
@@ -644,6 +693,10 @@ def _filter_defects(defects, params):
         defects = defects.filter(Q(use_case_id=case_id) | Q(related_use_cases=case_id)).distinct()
     if params.get('regression'):
         defects = defects.filter(is_regression=_flag(params['regression']))
+    if params.get('origin'):
+        if params['origin'] not in Defect.Origin.values:
+            raise _bad_request('origin', 'Origine inconnue.')
+        defects = defects.filter(origin=params['origin'])
     if params.get('ticket'):
         defects = defects.filter(ticket_number__iexact=params['ticket'].strip())
     search = params.get('search', '').strip()

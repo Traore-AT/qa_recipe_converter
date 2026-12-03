@@ -20,6 +20,11 @@ from .reports import COMPANY_FOOTER_LINES, LOGO_PATH, LOGO_RATIO
 
 NAVY, GRID = '132D5E', 'E2E8F0'
 STATUS_COLORS = {'Passé': '059669', 'Échoué': 'B91C1C', 'Bloqué': 'D97706', 'En cours': '2563EB', 'À tester': '64748B'}
+# Verdicts (couverture Jira, non-régression) : même code couleur que les statuts.
+STATUS_COLORS.update({
+    'Validé': '059669', 'Non-régression validée': '059669', 'En échec': 'B91C1C', 'Régression constatée': 'B91C1C',
+    'Toujours en échec': 'C2410C', 'Non exécuté': '64748B', 'À vérifier': '2563EB', 'Aucun cas à rejouer': '64748B',
+})
 LOGO_HEIGHT = 70
 HEADER_ROWS = 4  # logo (1), titre (2), sous-titre (3), espace (4)
 BORDER = Border(*(Side(style='thin', color=GRID) for _ in range(4)))
@@ -173,6 +178,16 @@ def generate_project_workbook(project, sprints, generated_by) -> bytes:
         ('Taux de réussite (%)', stats['success_rate']), ('Automatisation (%)', perf['automation_rate']),
         ('Anomalies', defects['total']), ('Anomalies actives', defects['active']), ('Cas en régression', perf['regressed_cases']),
         ('Délai moyen de résolution (jours)', defects['avg_resolution_days']),
+        ('Tickets Jira couverts', data['jira_coverage']['summary']['tickets']),
+        ('Tickets Jira validés', data['jira_coverage']['summary']['validated']),
+        ('Tickets Jira en échec', data['jira_coverage']['summary']['failed']),
+        ('Tickets couverts par un seul cas', data['jira_coverage']['summary']['single_case']),
+        ('Cas sans ticket Jira', data['jira_coverage']['summary']['cases_without_jira']),
+        ('Vérifications de non-régression', data['non_regression']['summary']['total']),
+        ('Non-régressions validées', data['non_regression']['summary']['passed']),
+        ('Régressions constatées (anomalies corrigées)', data['non_regression']['summary']['regression']),
+        ('Non-régressions à vérifier', data['non_regression']['summary']['pending'] + data['non_regression']['summary']['blocked']),
+        ('Environnements de test', ', '.join(f'{r["name"]} : {r["url"]}' for r in data['environments']['rows'])),
     ]
     _sheet(wb, 'Synthèse', 'Synthèse', subtitle, ['Indicateur', 'Valeur'], summary, [48, 44])
     _narrative_sheet(wb, subtitle, data['narrative'])
@@ -205,6 +220,28 @@ def generate_project_workbook(project, sprints, generated_by) -> bytes:
     if len(data['sprints']) > 1:
         _sprint_bar_chart(sprints_ws, len(data['sprints']))
     _defects_sheet(wb, subtitle, data['defects'])
+    _sheet(wb, 'Non-régression', 'Suivi de non-régression des anomalies', subtitle,
+           ['Anomalie', 'Titre', 'Sévérité', 'Statut', 'Tickets Jira', 'Détectée dans', 'Vérifiée dans', 'Cas rejoués',
+            'Passés', 'Verdict'],
+           [[r['ticket_number'], r['title'], r['severity_label'], r['status_label'], ', '.join(r['jira_tickets']),
+             r['detection_sprint'], r['sprint_name'],
+             ', '.join(f'CAS-{c["case_number"]:03d} ({c["status"]})' for c in r['cases']),
+             f'{r["passed"]} / {len(r["cases"])}', r['verification_label']] for r in data['non_regression']['rows']],
+           [15, 45, 12, 12, 18, 24, 24, 45, 10, 22], status_column=10)
+    _sheet(wb, 'Couverture Jira', 'Couverture des tickets Jira', subtitle,
+           ['Ticket Jira', 'Cas', 'Types de cas', 'Nombre de cas', 'Passés', 'Échoués', 'Bloqués', 'À tester / en cours',
+            'Anomalies actives', 'Anomalies (toutes)', 'Un seul cas', 'Verdict'],
+           [[r['jira_ticket'], _cases(r['case_numbers']),
+             ', '.join(f'{label} ({count})' for label, count in r['case_types'].items()),
+             r['stats']['total'], r['stats']['passed'], r['stats']['failed'], r['stats']['blocked'],
+             r['stats']['in_progress'] + r['stats']['not_run'], ', '.join(r['active_defects']), ', '.join(r['defects']),
+             _yes(r['single_case']), r['verdict_label']] for r in data['jira_coverage']['rows']],
+           [16, 36, 40, 14, 10, 10, 10, 18, 22, 22, 12, 14], status_column=12)
+    if data['environments']['rows']:
+        _sheet(wb, 'Environnements', 'Environnements de test', subtitle,
+               ['Environnement', 'URL', 'Description', 'Documents'],
+               [[r['name'], r['url'], r['description'], r['documents']] for r in data['environments']['rows']],
+               [32, 50, 60, 12])
     _sheet(wb, 'Régressions', 'Régressions', subtitle,
            ['Cas', 'Intitulé', 'Sprint', 'Détectée le', 'Occurrences', 'Statut actuel', 'Anomalies liées'],
            [[f'CAS-{r["case_number"]:03d}', r['title'], r['sprint_name'], _date(r['last_detected_at']), r['occurrences'],
@@ -214,9 +251,10 @@ def generate_project_workbook(project, sprints, generated_by) -> bytes:
            ['Membre', 'Cas', 'Passés', 'Échoués', 'Bloqués', 'En cours', 'À tester', 'Avancement (%)'],
            [[m['member'], m['total'], m['passed'], m['failed'], m['blocked'], m['in_progress'], m['not_run'], m['execution_rate']]
             for m in data['members']], [32, 9, 10, 10, 10, 11, 10, 16])
-    _sheet(wb, 'Cas de test', 'Cas de test', subtitle, ['Cas', 'Intitulé', 'Statut', 'Automatisé', 'Jira', 'Anomalies'],
-           [[f'CAS-{c["case_number"]:03d}', c['title'], c['status'], _yes(c['is_automated']), c['jira_ticket'], ', '.join(c['defects'])]
-            for c in data['cases']], [11, 70, 13, 13, 14, 32], status_column=3)
+    _sheet(wb, 'Cas de test', 'Cas de test', subtitle, ['Cas', 'Intitulé', 'Statut', 'Type de cas', 'Automatisé', 'Jira', 'Anomalies'],
+           [[f'CAS-{c["case_number"]:03d}', c['title'], c['status'], c['case_type'], _yes(c['is_automated']),
+             c['jira_ticket'], ', '.join(c['defects'])]
+            for c in data['cases']], [11, 64, 13, 16, 13, 14, 32], status_column=3)
     return _save(wb)
 
 
@@ -245,11 +283,13 @@ def _narrative_sheet(wb, subtitle, narrative):
 
 def _defects_sheet(wb, subtitle, rows):
     _sheet(wb, 'Anomalies', f'Anomalies ({len(rows)})', subtitle,
-           ['Ticket', 'Jira', 'Titre', 'Sévérité', 'Priorité', 'Statut', 'Régression', 'Cas', 'Sprint', 'Assignée à', 'Créée le', 'Résolue le'],
+           ['Ticket', 'Jira', 'Titre', 'Sévérité', 'Priorité', 'Statut', 'Régression', 'Cas', 'Tickets Jira des cas',
+            'Sprint de détection', 'Sprints suivis (non-régression)', 'Origine', 'Assignée à', 'Créée le', 'Résolue le'],
            [[d['ticket_number'], d['jira_key'], d['title'], d['severity_label'], d['priority_label'], d['status_label'],
-             _yes(d['is_regression']), _cases(d['case_numbers']), d['sprint_name'], d['assigned_to'],
+             _yes(d['is_regression']), _cases(d['case_numbers']), ', '.join(d.get('jira_tickets', [])), d['sprint_name'],
+             ', '.join(d.get('linked_sprints', [])), d.get('origin_label', ''), d['assigned_to'],
              _date(d['created_at']), _date(d['resolved_at'])] for d in rows],
-           [15, 12, 55, 12, 11, 12, 13, 20, 26, 22, 13, 13])
+           [15, 12, 55, 12, 11, 12, 13, 20, 20, 26, 30, 28, 22, 13, 13])
 
 
 def generate_defects_workbook(project, defects, generated_by) -> bytes:

@@ -167,7 +167,8 @@ def attention_cases(project, sprints, statuses):
     if not ids:
         return []
     cases = (ExtractedUseCase.objects.filter(id__in=ids).order_by('case_number')
-             .prefetch_related('comments__author', 'defects__assigned_to', 'related_defects__assigned_to'))
+             .prefetch_related('comments__author', 'defects__assigned_to', 'related_defects__assigned_to',
+                               'defects__sprint_links', 'related_defects__sprint_links'))
     assignments = UseCaseAssignment.objects.filter(use_case_id__in=ids, assigned_to__isnull=False)
     if sprints is not None:
         assignments = assignments.filter(sprint__in=sprints)
@@ -181,8 +182,10 @@ def attention_cases(project, sprints, statuses):
     items = []
     for case in cases:
         comments = sorted(case.comments.all(), key=lambda c: c.created_at)
+        # Anomalies du périmètre : détectées dans ses sprints ou qui y sont suivies (même ticket Jira).
         defects = {d.id: d for d in (*case.defects.all(), *case.related_defects.all())
-                   if sprint_ids is None or d.sprint_id in (None, *sprint_ids)}
+                   if sprint_ids is None or d.sprint_id in (None, *sprint_ids)
+                   or any(link.sprint_id in sprint_ids for link in d.sprint_links.all())}
         open_defects = [d for d in defects.values() if d.is_open]
         last = comments[-1] if comments else None
         items.append({
@@ -265,6 +268,11 @@ def project_narrative(project, sprints, data):
     blocked = [i for i in items if i['status'] == 'Bloqué']
     critical_open = sum(1 for i in items for d in i['defects'] if d['severity'] == 'critical')
     critical_open = max(critical_open, _critical_active(data['defects']))
+    nr, coverage = data['non_regression'], data['jira_coverage']
+    nr_regressions = [r for r in nr['rows'] if r['verification'] == 'regression']
+    # Un correctif mis en défaut en non-régression est aussi bloquant qu'une anomalie critique ouverte.
+    critical_open += len({r['ticket_number'] for r in nr_regressions})
+    _flag_fix_regressions(items, nr_regressions)
     level = satisfaction(stats, critical_open)
     regressions = data['regressions']
 
@@ -313,12 +321,14 @@ def project_narrative(project, sprints, data):
                          plural(major_n, 'majeure', 'majeures') if major_n else ''])
         key_points.append(cap(plural(defects['active'], 'anomalie active', 'anomalies actives', spell=True,
                                      feminine=True)) + (f', dont {severity}.' if severity else '.'))
-    elif stats['executed']:
+    elif stats['executed'] and not nr_regressions:
         key_points.append('Aucune anomalie active sur le périmètre.')
     if regressions:
         key_points.append(cap(plural(len(regressions), 'cas a régressé', 'cas ont régressé', spell=True))
                           + (' (validé auparavant, en échec depuis).' if len(regressions) == 1
                              else ' (validés auparavant, en échec depuis).'))
+    key_points += _coverage_points(coverage['summary'])
+    key_points += _non_regression_points(nr['summary'])
     rated = [s for s in data['sprints'] if s['stats']['executed']]
     if kind != 'sprint' and len(rated) > 1:
         best = max(rated, key=lambda s: s['stats']['success_rate'])
@@ -363,6 +373,16 @@ def project_narrative(project, sprints, data):
         target = 'de la régression détectée' if len(regressions) == 1 else f'des {len(regressions)} régressions'
         recommendations.append(f'Analyser les causes {target} et renforcer la campagne de non-régression '
                                'sur les fonctionnalités concernées.')
+    recommendations += _non_regression_recommendations(nr['rows'])
+    single = [r['jira_ticket'] for r in coverage['rows'] if r['single_case']]
+    if single:
+        shown = join(single[:6]) + (f' et {plural(len(single) - 6, "autre")}' if len(single) > 6 else '')
+        recommendations.append(f'Renforcer la conception des tests de {shown} : '
+                               + ('ce ticket n\'est couvert' if len(single) == 1 else 'ces tickets ne sont couverts')
+                               + " que par un seul cas ; ajouter les cas d'échec et les cas limites.")
+    if coverage['summary']['cases_without_jira'] and coverage['summary']['tickets']:
+        recommendations.append(f'Rattacher à leur ticket Jira les {plural(coverage["summary"]["cases_without_jira"], "cas")} '
+                               'qui n\'en ont pas, afin de garantir la traçabilité exigences ↔ tests.')
     remaining = stats['total'] - stats['executed']
     if remaining:
         target = 'le cas restant' if remaining == 1 else f'les {remaining} cas restants'
@@ -393,6 +413,15 @@ def project_narrative(project, sprints, data):
         elif defects['active']:
             conclusion.append(f'{defects["active"]} anomalies demeurent actives et doivent être suivies '
                               "jusqu'à leur résolution.")
+        if nr_regressions:
+            tickets = sorted({r['ticket_number'] for r in nr_regressions})
+            conclusion.append(
+                f'Le suivi de non-régression met en évidence {plural(len(tickets), "anomalie corrigée", "anomalies corrigées", spell=True, feminine=True)} '
+                f'de nouveau mise{"s" if len(tickets) > 1 else ""} en défaut ({join(tickets)}) : '
+                f'{"sa" if len(tickets) == 1 else "leur"} réouverture et {"sa" if len(tickets) == 1 else "leur"} '
+                'correction sont un préalable à la mise en production.')
+        elif nr['summary']['total'] and nr['summary']['passed'] == nr['summary']['total']:
+            conclusion.append('Toutes les vérifications de non-régression des anomalies corrigées sont concluantes.')
         conclusion.append(f'Le niveau de satisfaction est jugé « {level["label"]} ».')
         if stats['passed'] == stats['total']:
             conclusion.append(FULL_SUCCESS_NOTE)
@@ -417,6 +446,74 @@ def project_narrative(project, sprints, data):
         'verdict': verdict(stats, critical_open),
         'conclusion': conclusion,
     }
+
+
+def _flag_fix_regressions(items, rows):
+    """Plan d'action : un cas qui met un correctif en défaut demande la réouverture de l'anomalie."""
+    by_case = defaultdict(list)
+    for row in rows:
+        for case in row['cases']:
+            if case['status'] == 'Échoué':
+                by_case[case['case_number']].append(row)
+    for item in items:
+        for row in by_case.get(item['case_number'], []):
+            if all(d['ticket_number'] != row['ticket_number'] for d in item['defects']):
+                item['defects'].append({'ticket_number': row['ticket_number'], 'title': row['title'],
+                                        'severity': row['severity'], 'severity_label': row['severity_label'],
+                                        'status_label': row['status_label'], 'assigned_to': ''})
+            item['action'] = f'Rouvrir {row["ticket_number"]} (correctif mis en défaut) puis retester'
+
+
+def _coverage_points(summary):
+    """Couverture des tickets Jira par les cas de test."""
+    if not summary['tickets']:
+        return []
+    parts = [f'{summary["validated"]} validé{"s" if summary["validated"] > 1 else ""}']
+    if summary['failed']:
+        parts.append(f'{summary["failed"]} avec au moins un cas en échec')
+    if summary['blocked']:
+        parts.append(f'{summary["blocked"]} bloqué{"s" if summary["blocked"] > 1 else ""}')
+    pending = summary['in_progress'] + summary['not_run']
+    if pending:
+        parts.append(f'{pending} en cours de test')
+    return [f'{cap(plural(summary["tickets"], "ticket Jira couvert", "tickets Jira couverts"))} par '
+            f'{plural(summary["cases_with_jira"], "cas", "cas")} de test (nominal, échec, limite…) : {join(parts)}.']
+
+
+def _non_regression_points(summary):
+    """Bilan des vérifications de non-régression des anomalies."""
+    if not summary['total']:
+        return []
+    parts = []
+    if summary['passed']:
+        parts.append(plural(summary['passed'], 'validée', 'validées'))
+    if summary['regression']:
+        parts.append(plural(summary['regression'], 'régression constatée', 'régressions constatées'))
+    if summary['still_failing']:
+        parts.append(plural(summary['still_failing'], 'toujours en échec', 'toujours en échec'))
+    if summary['blocked']:
+        parts.append(plural(summary['blocked'], 'bloquée', 'bloquées'))
+    if summary['pending']:
+        parts.append(plural(summary['pending'], 'à vérifier', 'à vérifier'))
+    return [f'Non-régression : {plural(summary["total"], "vérification", "vérifications")} '
+            f'portant sur {plural(summary["defects"], "anomalie", "anomalies")} '
+            f'déjà signalée{"s" if summary["defects"] > 1 else ""} dans un sprint antérieur — {join(parts)}.']
+
+
+def _non_regression_recommendations(rows):
+    recommendations = []
+    broken = [r for r in rows if r['verification'] == 'regression']
+    if broken:
+        recommendations.append(
+            'Rouvrir et analyser ' + join(
+                f'{r["ticket_number"]} ({", ".join(r["jira_tickets"]) or "sans ticket Jira"}, sprint « {r["sprint_name"]} »)'
+                for r in broken[:5])
+            + ' : le correctif est mis en défaut par les cas de non-régression.')
+    pending = sorted({r['ticket_number'] for r in rows if r['verification'] in ('pending', 'blocked')})
+    if pending:
+        recommendations.append(f'Exécuter les cas de non-régression des anomalies {join(pending[:8])} '
+                               'pour confirmer leur correction.')
+    return recommendations
 
 
 def _critical_active(defect_rows):

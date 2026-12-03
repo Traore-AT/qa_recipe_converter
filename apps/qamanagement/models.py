@@ -145,8 +145,15 @@ class Defect(models.Model):
         CLOSED     = 'closed',     'Fermé'
         REOPENED   = 'reopened',   'Réouvert'
 
+    class Origin(models.TextChoices):
+        MANUAL     = 'manual',     'Signalée manuellement'
+        CASE_LABEL = 'case_label', 'Étiquette « Bug » sur un cas'
+        TEST_RUN   = 'test_run',   'Import de résultats automatisés'
+        JIRA       = 'jira',       'Importée depuis Jira'
+
     id                  = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     ticket_number       = models.CharField(max_length=20, unique=True, blank=True)
+    origin              = models.CharField(max_length=12, choices=Origin.choices, default=Origin.MANUAL)
     sprint              = models.ForeignKey(Sprint, on_delete=models.SET_NULL, null=True, blank=True, related_name='defects')
     use_case            = models.ForeignKey('core.ExtractedUseCase', on_delete=models.SET_NULL, null=True, blank=True, related_name='defects')
     project             = models.ForeignKey('teams.Project', on_delete=models.CASCADE, related_name='defects')
@@ -213,6 +220,38 @@ class Defect(models.Model):
             self.resolved_at = self.resolved_at or now
             self.closed_at = (self.closed_at or now) if new_status == self.Status.CLOSED else None
         self.status = new_status
+
+
+class CaseLabel(models.Model):
+    """
+    Étiquette posée sur un cas de test dans un sprint (« Bug », « Évolution », « À clarifier »).
+
+    L'étiquette « Bug » alimente la gestion des anomalies : elle crée l'anomalie du ticket Jira du cas,
+    ou rattache le cas à l'anomalie déjà ouverte sur ce ticket (`defect`). L'anomalie est ensuite suivie
+    dans les sprints du même ticket Jira (non-régression).
+    """
+    class Kind(models.TextChoices):
+        BUG        = 'bug',        'Bug'
+        EVOLUTION  = 'evolution',  'Évolution'
+        TO_CLARIFY = 'to_clarify', 'À clarifier'
+
+    id         = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    use_case   = models.ForeignKey('core.ExtractedUseCase', on_delete=models.CASCADE, related_name='labels')
+    sprint     = models.ForeignKey(Sprint, on_delete=models.CASCADE, related_name='case_labels')
+    kind       = models.CharField(max_length=12, choices=Kind.choices)
+    note       = models.CharField(max_length=500, blank=True, default='')
+    defect     = models.ForeignKey('Defect', on_delete=models.SET_NULL, null=True, blank=True, related_name='case_labels')
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='case_labels')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['created_at']
+        constraints = [models.UniqueConstraint(fields=['use_case', 'sprint', 'kind'], name='uniq_case_sprint_label')]
+        verbose_name = 'Étiquette de cas'
+        verbose_name_plural = 'Étiquettes de cas'
+
+    def __str__(self):
+        return f'{self.get_kind_display()} — CAS-{self.use_case.case_number:03d} ({self.sprint.name})'
 
 
 class DefectSprintLink(models.Model):

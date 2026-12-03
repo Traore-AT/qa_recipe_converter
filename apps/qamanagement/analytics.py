@@ -147,8 +147,10 @@ def project_performance(project, sprints=None):
     statuses = scope_case_statuses(project, sprints)
     stats = summarize_statuses(statuses.values())
     defects = defect_stats(scope_defects(project, sprints))
-    regressed = (scope_executions(project, sprints).filter(is_regression=True, use_case_id__in=statuses)
-                 .values('use_case_id').distinct().count())
+    regressed = set(scope_executions(project, sprints).filter(is_regression=True, use_case_id__in=statuses)
+                    .values_list('use_case_id', flat=True))
+    # Un cas qui met en défaut le correctif d'une anomalie (non-régression) est lui aussi une régression.
+    regressed = len({str(r) for r in regressed} | fix_regression_case_ids(project, sprints))
     automated = ExtractedUseCase.objects.filter(id__in=statuses, is_automated=True).count()
     return score_performance(stats, defects, regressed, automated)
 
@@ -363,6 +365,8 @@ def member_workload(project, sprints=None):
 
 def defect_row(d):
     """Ligne d'anomalie des rapports et exports."""
+    from .traceability import defect_keys
+    links = sorted(d.sprint_links.all(), key=lambda link: (link.sprint.start_date, link.created_at))
     return {
         'id': str(d.id),
         'ticket_number': d.ticket_number,
@@ -372,13 +376,171 @@ def defect_row(d):
         'priority': d.priority, 'priority_label': d.get_priority_display(),
         'status': d.status, 'status_label': d.get_status_display(),
         'is_regression': d.is_regression,
+        'origin': d.origin, 'origin_label': d.get_origin_display(),
         'case_numbers': sorted({c.case_number for c in d.related_use_cases.all()}
                                | ({d.use_case.case_number} if d.use_case else set())),
         'sprint_name': d.sprint.name if d.sprint else None,
+        # Sprints où l'anomalie est aussi suivie (même ticket Jira, rattachement manuel).
+        'linked_sprints': [link.sprint.name for link in links if link.sprint_id != d.sprint_id],
+        'jira_tickets': sorted(defect_keys(d)),
         'assigned_to': user_label(d.assigned_to),
         'created_at': d.created_at.isoformat(),
         'resolved_at': d.resolved_at.isoformat() if d.resolved_at else None,
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Couverture des tickets Jira, non-régression des anomalies, environnements
+# ─────────────────────────────────────────────────────────────────────────────
+
+COVERAGE_LABELS = {
+    'failed': 'En échec', 'blocked': 'Bloqué', 'in_progress': 'En cours',
+    'not_run': 'Non exécuté', 'validated': 'Validé',
+}
+
+
+def case_type_label(case):
+    from .sprint_import import CASE_TYPES, detect_case_type
+    return CASE_TYPES.get(detect_case_type({'use_case_text': case.use_case_text, 'description': case.description}), '')
+
+
+def jira_coverage(cases, statuses, defects):
+    """
+    Couverture de chaque ticket Jira (user story) du périmètre : ses cas (nominal, échec, limite…),
+    leurs résultats, ses anomalies et un verdict. Un ticket couvert par un seul cas est signalé :
+    ses scénarios d'échec et ses cas limites ne sont probablement pas testés.
+    """
+    from .traceability import defect_keys, keys_of
+    groups = defaultdict(list)
+    for case in cases:
+        for key in keys_of(case.jira_ticket):
+            groups[key].append(case)
+    defects_by_key = defaultdict(dict)
+    for d in defects:
+        for key in defect_keys(d):
+            defects_by_key[key][d.ticket_number] = d.is_open
+
+    rows = []
+    for key in sorted(groups):
+        members = sorted(groups[key], key=lambda c: c.case_number)
+        st = summarize_statuses([statuses[c.id] for c in members])
+        if st['failed']:
+            code = 'failed'
+        elif st['blocked']:
+            code = 'blocked'
+        elif st['passed'] == st['total']:
+            code = 'validated'
+        elif not st['executed']:
+            code = 'not_run'
+        else:
+            code = 'in_progress'
+        types = defaultdict(int)
+        for case in members:
+            types[case_type_label(case) or 'Non précisé'] += 1
+        known = defects_by_key.get(key, {})
+        rows.append({
+            'jira_ticket': key,
+            'case_numbers': [c.case_number for c in members],
+            'case_types': dict(types),
+            'stats': st,
+            'defects': sorted(known),
+            'active_defects': sorted(t for t, is_open in known.items() if is_open),
+            'single_case': len(members) == 1,
+            'verdict': code, 'verdict_label': COVERAGE_LABELS[code],
+        })
+    counts = defaultdict(int)
+    for row in rows:
+        counts[row['verdict']] += 1
+    return {
+        'rows': rows,
+        'summary': {
+            'tickets': len(rows),
+            'cases_with_jira': len({c.id for members in groups.values() for c in members}),
+            'cases_without_jira': sum(1 for c in cases if not keys_of(c.jira_ticket)),
+            'single_case': sum(r['single_case'] for r in rows),
+            **{code: counts[code] for code in COVERAGE_LABELS},
+        },
+    }
+
+
+def non_regression(project, sprints=None):
+    """
+    Vérifications de non-régression du périmètre : pour chaque anomalie suivie dans un sprint postérieur
+    à sa détection, les cas du même ticket Jira rejoués dans ce sprint et le verdict obtenu.
+    """
+    from .models import DefectSprintLink
+    from . import traceability
+    links = (DefectSprintLink.objects.filter(defect__project=project)
+             .select_related('sprint', 'defect__sprint', 'defect__use_case')
+             .prefetch_related('defect__related_use_cases'))
+    if sprints is not None:
+        links = links.filter(sprint__in=sprints)
+    case_cache, rows = {}, []
+    for link in links:
+        defect = link.defect
+        if traceability.phase(defect, link.sprint) != 'after':
+            continue
+        if defect.pk not in case_cache:
+            keys = traceability.defect_keys(defect)
+            case_cache[defect.pk] = {c.pk: c for c in [*traceability.cases_with_keys(project.pk, keys),
+                                                        *traceability.defect_cases(defect)]}
+        report = traceability.link_report(defect, link.sprint, link, case_cache[defect.pk])
+        if not report['cases']:
+            continue
+        rows.append({
+            'ticket_number': defect.ticket_number, 'title': defect.title,
+            'severity': defect.severity, 'severity_label': defect.get_severity_display(),
+            'status': defect.status, 'status_label': defect.get_status_display(), 'is_open': defect.is_open,
+            'jira_tickets': sorted(traceability.defect_keys(defect)),
+            'detection_sprint': defect.sprint.name if defect.sprint_id else None,
+            'sprint_name': link.sprint.name, 'sprint_start': link.sprint.start_date.isoformat(),
+            'cases': [{'id': c['id'], 'case_number': c['case_number'], 'status': c['status'], 'title': c['title']}
+                      for c in report['cases']],
+            'passed': sum(c['status'] == 'Passé' for c in report['cases']),
+            'verification': report['verification'], 'verification_label': report['verification_label'],
+        })
+    order = list(traceability.VERIFICATION_LABELS)
+    rows.sort(key=lambda r: (order.index(r['verification']), r['sprint_start'], r['ticket_number']))
+    counts = {code: sum(r['verification'] == code for r in rows) for code in order}
+    return {'rows': rows, 'summary': {'total': len(rows), **counts,
+                                      'defects': len({r['ticket_number'] for r in rows})}}
+
+
+def fix_regression_case_ids(project, sprints=None):
+    """Cas en échec qui mettent en défaut le correctif d'une anomalie (verdict « régression constatée »)."""
+    from .models import DefectSprintLink
+    if not DefectSprintLink.objects.filter(defect__project=project, defect__status__in=('resolved', 'closed')).exists():
+        return set()
+    return {c['id'] for r in non_regression(project, sprints)['rows'] if r['verification'] == 'regression'
+            for c in r['cases'] if c['status'] == 'Échoué'}
+
+
+def test_environments(project):
+    """Environnements de test du projet (dossiers portant une URL) et volume de documentation associé."""
+    from django.db.models import Count
+    from .models import ProjectFolder
+    folders = list(ProjectFolder.objects.filter(project=project).select_related('parent')
+                   .annotate(docs=Count('documents')))
+    children = defaultdict(list)
+    for folder in folders:
+        children[folder.parent_id].append(folder)
+
+    def documents(folder):
+        return folder.docs + sum(documents(child) for child in children[folder.pk])
+
+    by_id = {f.pk: f for f in folders}
+
+    def path(folder):
+        names = []
+        while folder is not None:
+            names.append(folder.name)
+            folder = by_id.get(folder.parent_id)
+        return ' / '.join(reversed(names))
+
+    rows = [{'name': path(f), 'url': f.environment_url, 'description': f.description, 'documents': documents(f)}
+            for f in folders if f.environment_url]
+    return {'rows': sorted(rows, key=lambda r: r['name'].lower()),
+            'documents': sum(f.docs for f in folders), 'folders': len(folders)}
 
 
 def build_report(project, sprints=None):
@@ -386,7 +548,7 @@ def build_report(project, sprints=None):
     cases = list(ExtractedUseCase.objects.filter(id__in=statuses).order_by('case_number', 'order'))
 
     defects = list(scope_defects(project, sprints).select_related('use_case', 'sprint', 'assigned_to')
-                   .prefetch_related('related_use_cases').order_by('-created_at'))
+                   .prefetch_related('related_use_cases', 'sprint_links__sprint').order_by('-created_at'))
     tickets = defaultdict(list)
     for d in defects:
         for cid in {d.use_case_id, *(c.id for c in d.related_use_cases.all())}:
@@ -417,13 +579,22 @@ def build_report(project, sprints=None):
             'id': str(c.id),
             'case_number': c.case_number,
             'title': c.use_case_text or c.description,
+            'case_type': case_type_label(c),
             'status': statuses[c.id],
             'is_automated': c.is_automated,
             'jira_ticket': c.jira_ticket,
             'defects': tickets.get(c.id, []),
         } for c in cases],
         'defects': [defect_row(d) for d in defects],
+        'jira_coverage': jira_coverage(cases, statuses, defects),
+        'non_regression': non_regression(project, sprints),
+        'environments': test_environments(project),
     }
+    for row in data['non_regression']['rows']:
+        verified = {c['id'] for c in row['cases']}
+        for case in data['cases']:
+            if case['id'] in verified and row['ticket_number'] not in case['defects']:
+                case['defects'].append(row['ticket_number'])
     from .narrative import project_narrative
     # Phrases clés (introduction, points clés, plan d'action, recommandations, conclusion).
     data['narrative'] = project_narrative(project, sprints, data)
