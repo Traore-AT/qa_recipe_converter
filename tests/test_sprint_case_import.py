@@ -37,7 +37,7 @@ def board_ids(env, sprint):
 
 class TestPreview:
     def test_dry_run_reports_new_cases_and_duplicates_without_saving(self, env):
-        ExtractedUseCase.objects.create(project=env.project, use_case_text='Déconnexion', jira_ticket='QA-2')
+        ExtractedUseCase.objects.create(project=env.project, use_case_text='Déconnexion', jira_ticket='QA-2', steps='Quitter')
         before = ExtractedUseCase.objects.count()
         resp = post(env, env.s2, dry_run='true')
         assert resp.status_code == 200, resp.data

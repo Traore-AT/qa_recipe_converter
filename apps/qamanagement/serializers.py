@@ -6,7 +6,7 @@ from .models import (
     Sprint, UseCaseAssignment, Defect, DefectComment, DefectHistory, WeeklyReport, ActivityLog,
     UseCaseComment, UseCaseScreenshot, ProjectQASettings,
 )
-from . import jira
+from . import jira, traceability
 from .services import resolve_assignee
 from apps.teams.serializers import UserPublicSerializer, ProjectSerializer
 from apps.teams.models import ProjectMember
@@ -79,7 +79,7 @@ class UseCaseAssignmentSerializer(serializers.ModelSerializer):
                   'jira_ticket', 'description', 'preconditions', 'steps', 'expected_results', 'observed_results', 'jira_url',
                   'case_number', 'sprint', 'assigned_to', 'assigned_to_user', 'assigned_by',
                   'assigned_by_user', 'assigned_at', 'status', 'defects', 'open_defects_count', 'is_regression',
-                  'carried_from_name', 'other_sprints']
+                  'carried_from_name', 'other_sprints', 'non_regression_defects']
         read_only_fields = ['id', 'assigned_by', 'assigned_at', 'status']
 
     status             = serializers.CharField(source='effective_status', read_only=True)
@@ -88,6 +88,16 @@ class UseCaseAssignmentSerializer(serializers.ModelSerializer):
     is_regression      = serializers.SerializerMethodField()
     carried_from_name  = serializers.CharField(source='carried_from.name', read_only=True, default=None)
     other_sprints      = serializers.SerializerMethodField()
+    non_regression_defects = serializers.SerializerMethodField()
+
+    def get_non_regression_defects(self, obj):
+        """Anomalies d'autres sprints, sur le même ticket Jira, que ce cas vérifie dans son sprint."""
+        if not obj.sprint_id:
+            return []
+        cache = self.context.setdefault('_non_regression', {}) if isinstance(self.context, dict) else {}
+        if obj.sprint_id not in cache:
+            cache[obj.sprint_id] = traceability.case_watch_map(obj.sprint)
+        return cache[obj.sprint_id].get(str(obj.use_case_id), [])
 
     def get_other_sprints(self, obj):
         """Autres sprints contenant ce cas, avec son résultat dans chacun (badge « Aussi dans »)."""
@@ -265,10 +275,13 @@ class DefectSerializer(serializers.ModelSerializer):
     regression_of_ticket = serializers.CharField(source='regression_of.ticket_number', read_only=True, default=None)
     comments_count    = serializers.SerializerMethodField()
     jira_url          = serializers.SerializerMethodField()
+    jira_tickets      = serializers.SerializerMethodField()
+    linked_sprints    = serializers.SerializerMethodField()
 
     class Meta:
         model = Defect
-        fields = ['id', 'ticket_number', 'sprint', 'sprint_name', 'use_case', 'use_case_detail',
+        fields = ['id', 'ticket_number', 'sprint', 'sprint_name', 'linked_sprints', 'jira_tickets',
+                  'use_case', 'use_case_detail',
                   'related_use_cases', 'related_cases', 'project', 'title', 'description',
                   'severity', 'priority', 'status',
                   'is_regression', 'regression_of', 'regression_of_ticket', 'resolution',
@@ -293,6 +306,18 @@ class DefectSerializer(serializers.ModelSerializer):
     def get_comments_count(self, obj):
         return len(obj.comments.all())
 
+    def get_jira_tickets(self, obj):
+        """Tickets Jira (stories) couverts par l'anomalie, via ses cas de test."""
+        return sorted(traceability.defect_keys(obj))
+
+    def get_linked_sprints(self, obj):
+        """Sprints auxquels l'anomalie appartient (détection, même ticket Jira, manuel)."""
+        links = sorted(obj.sprint_links.all(), key=lambda link: (link.sprint.start_date, link.created_at))
+        return [{'id': str(link.sprint_id), 'name': link.sprint.name, 'status': link.sprint.status,
+                 'kind': link.sprint.kind, 'source': link.source, 'source_label': link.get_source_display(),
+                 'jira_keys': link.jira_keys, 'phase': traceability.phase(obj, link.sprint)}
+                for link in links]
+
 
 class DefectWriteSerializer(serializers.ModelSerializer):
     """Création et modification d'une anomalie, avec contrôle de cohérence projet / sprint / cas."""
@@ -300,13 +325,21 @@ class DefectWriteSerializer(serializers.ModelSerializer):
     ATTACHMENT_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf', 'text/plain', 'video/mp4']
 
     is_regression = serializers.BooleanField(required=False, allow_null=True, default=serializers.empty)
+    # Sprints rattachés manuellement (en plus du sprint de détection et des sprints du même ticket Jira).
+    linked_sprint_ids = serializers.PrimaryKeyRelatedField(queryset=Sprint.objects.all(), many=True,
+                                                           required=False, write_only=True)
 
     class Meta:
         model = Defect
         fields = ['sprint', 'use_case', 'related_use_cases', 'title', 'description', 'severity', 'priority',
                   'status', 'is_regression', 'regression_of', 'resolution',
                   'assigned_to', 'steps_to_reproduce', 'expected_behavior',
-                  'actual_behavior', 'environment', 'attachment']
+                  'actual_behavior', 'environment', 'attachment', 'linked_sprint_ids']
+
+    def validate_linked_sprint_ids(self, value):
+        if any(s.project_id != self.context['project'].id for s in value):
+            raise serializers.ValidationError('Les sprints doivent appartenir à ce projet.')
+        return value
 
     def validate_attachment(self, value):
         if value:

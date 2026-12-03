@@ -378,7 +378,9 @@ class TestDefects:
         get = lambda q: client.get(f'{env.base}/defects/?{q}').data  # noqa: E731
         assert get('')['count'] == 23 and len(get('')['results']) == 23
         assert get('page=2')['count'] == 23 and len(get('page=2')['results']) == 3
-        assert get(f'sprint={env.s1.id}')['count'] == 3
+        # « Lié » porte sur un cas joué dans le sprint 1 : elle lui est rattachée (non sprint de détection).
+        assert get(f'sprint={env.s1.id}')['count'] == 4
+        assert get(f'sprint={env.s1.id}&sprint_scope=detection')['count'] == 3
         assert get('sprint=none')['count'] == 20
         assert get('regression=true')['count'] == 1
         assert get(f'use_case={env.cases[0].id}')['results'][0]['title'] == 'Lié'

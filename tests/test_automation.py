@@ -217,7 +217,7 @@ class TestRegressionCampaign:
 
     def test_one_click(self, env):  # noqa: F811
         self.regress(env)
-        assert api(env.viewer).get(f'{env.base}/regression-campaign/').data == {'all': 3, 'active': 1}
+        assert api(env.viewer).get(f'{env.base}/regression-campaign/').data == {'all': 3, 'active': 1, 'defects': 0}
         resp = self.post(env)
         assert resp.status_code == 201 and resp.data['cases'] == 3
         sprint = Sprint.objects.get(id=resp.data['sprint']['id'])

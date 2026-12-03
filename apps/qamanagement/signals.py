@@ -13,15 +13,16 @@ Les appelants peuvent préciser le contexte via deux attributs transitoires :
 from datetime import timedelta
 
 from django.db.models import Q
-from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
+from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
 
 from apps.core.background import run_in_background
 from apps.core.models import ExtractedUseCase
 from apps.teams.models import ProjectMember, TeamMember
-from .models import Defect, Sprint, UseCaseAssignment, UseCaseExecution, UseCaseScreenshot
+from .models import Defect, ProjectDocument, Sprint, UseCaseAssignment, UseCaseExecution, UseCaseScreenshot
 from .notifications import queue_regression, send_sprint_report
+from . import traceability
 
 OPEN_SPRINTS = (Sprint.Status.ACTIVE, Sprint.Status.PLANNED)
 
@@ -44,10 +45,21 @@ def is_regression(use_case, old_status, new_status):
 
 @receiver(pre_save, sender=ExtractedUseCase)
 def remember_previous_status(sender, instance, raw=False, **kwargs):
-    instance._previous_status = None
+    instance._previous_status = instance._previous_jira = None
     if not raw and not instance._state.adding:
-        instance._previous_status = (
-            ExtractedUseCase.objects.filter(pk=instance.pk).values_list('status', flat=True).first())
+        previous = ExtractedUseCase.objects.filter(pk=instance.pk).values_list('status', 'jira_ticket').first()
+        if previous:
+            instance._previous_status, instance._previous_jira = previous
+
+
+@receiver(post_save, sender=ExtractedUseCase)
+def relink_defects_on_jira_change(sender, instance, created, raw=False, **kwargs):
+    """Un cas change de ticket Jira : les anomalies de l'ancien et du nouveau ticket sont re-rattachées."""
+    if raw or created or not instance.project_id:
+        return
+    old = getattr(instance, '_previous_jira', None)
+    if old is not None and traceability.keys_of(old) != traceability.keys_of(instance.jira_ticket):
+        traceability.sync_cases([instance], extra_keys=traceability.keys_of(old))
 
 
 @receiver(post_save, sender=ExtractedUseCase)
@@ -91,6 +103,43 @@ def track_status_change(sender, instance, created, raw=False, update_fields=None
         queue_regression(execution)
 
 
+@receiver(post_save, sender=UseCaseAssignment)
+def link_defects_to_new_sprint(sender, instance, created, raw=False, update_fields=None, **kwargs):
+    """Un cas entre dans un sprint : les anomalies de son ticket Jira y sont suivies en non-régression."""
+    if raw or not instance.sprint_id:
+        return
+    if created or update_fields is None or 'sprint' in update_fields:
+        traceability.sync_cases([instance.use_case])
+
+
+@receiver(pre_save, sender=Defect)
+def remember_defect_scope(sender, instance, raw=False, **kwargs):
+    instance._previous_scope = None
+    if not raw and not instance._state.adding:
+        instance._previous_scope = (
+            Defect.objects.filter(pk=instance.pk).values_list('sprint_id', 'use_case_id').first())
+
+
+@receiver(post_save, sender=Defect)
+def link_defect_to_sprints(sender, instance, created, raw=False, **kwargs):
+    """Sprint de détection et sprints du même ticket Jira, dès que l'anomalie ou son cas change."""
+    if raw:
+        return
+    if created or getattr(instance, '_previous_scope', None) != (instance.sprint_id, instance.use_case_id):
+        traceability.sync_defect(instance)
+
+
+@receiver(m2m_changed, sender=Defect.related_use_cases.through)
+def relink_defect_on_related_cases(sender, instance, action, reverse, pk_set=None, **kwargs):
+    if action not in ('post_add', 'post_remove', 'post_clear'):
+        return
+    if not reverse:
+        traceability.sync_defect(instance)
+    else:  # depuis le cas : `pk_set` désigne les anomalies concernées
+        for defect in Defect.objects.filter(pk__in=pk_set or ()):
+            traceability.sync_defect(defect)
+
+
 @receiver(pre_save, sender=Sprint)
 def freeze_results_on_completion(sender, instance, raw=False, **kwargs):
     """Repère la clôture d'un sprint (ses affectations portent déjà leurs résultats, désormais figés)."""
@@ -116,6 +165,12 @@ def delete_screenshot_file(sender, instance, **kwargs):
 @receiver(post_delete, sender=Defect)
 def delete_defect_attachment(sender, instance, **kwargs):
     _delete_file(instance.attachment)
+
+
+@receiver(post_delete, sender=ProjectDocument)
+def delete_project_document_file(sender, instance, **kwargs):
+    """Document supprimé (seul ou avec son dossier / son projet) : son fichier l'est aussi."""
+    _delete_file(instance.file)
 
 
 def _delete_file(field_file):
