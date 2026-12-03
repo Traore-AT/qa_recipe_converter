@@ -137,13 +137,17 @@ def send_sprint_report(sprint_id, generated_by='Envoi automatique', automatic=Tr
     if not recipients:
         return False
     stats = sprint.stats
+    from .analytics import non_regression
+    nr = non_regression(project, [sprint])['summary']
     pdf = generate_project_report(project, [sprint], generated_by)
     filename = f'rapport-{project.slug}-{slugify(sprint.name) or "sprint"}.pdf'
     sent = _send(
         project, recipients, f'Rapport du sprint {sprint.name}', f'Rapport de sprint — {sprint.name}',
         f'Le sprint « {sprint.name} » est {sprint.get_status_display().lower()}. Son rapport complet est joint à cet e-mail.',
         [('Période', f'{sprint.start_date:%d/%m/%Y} au {sprint.end_date:%d/%m/%Y}'), ('Cas de test', stats['total']),
-         ('Passés', stats['passed']), ('Échoués', stats['failed']), ('Avancement', f'{stats["progress_pct"]} %')],
+         ('Passés', stats['passed']), ('Échoués', stats['failed']), ('Avancement', f'{stats["progress_pct"]} %'),
+         *([('Non-régression', f'{nr["passed"]} validée(s) · {nr["regression"]} régression(s) constatée(s) · '
+                               f'{nr["pending"] + nr["blocked"]} à vérifier')] if nr['total'] else [])],
         project_url(project, f'/sprints/{sprint.id}'), 'Ouvrir le sprint',
         [(filename, pdf, 'application/pdf')])
     if sent:

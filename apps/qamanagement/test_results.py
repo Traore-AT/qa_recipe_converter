@@ -260,6 +260,7 @@ def apply_plan(project, plan, user, sprint=None, create_defects=False):
                 title = f'CAS-{case.case_number:03d} — échec du test automatisé : {case.use_case_text or case.description}'
                 created.append(Defect.objects.create(
                     project=project, use_case=case, sprint=linked, reported_by=user, title=title[:300],
+                    origin=Defect.Origin.TEST_RUN,
                     description='Créée automatiquement lors de l’import des résultats de tests.',
                     actual_behavior=message, expected_behavior=case.expected_results,
                     steps_to_reproduce=case.steps,

@@ -143,12 +143,35 @@ def line_chart(points, series, percent, width, height=170):
 
 def status_bar(stats, width):
     """Répartition des cas par statut : barre segmentée (blocs séparés de 1,5 pt), part dans les blocs larges."""
-    total = stats.get('total') or 0
-    parts = [(key, label, fill, ink, stats.get(key, 0)) for key, label, fill, ink in STATUS_ORDER if stats.get(key)]
+    parts = [(label, stats.get(key, 0), fill, ink) for key, label, fill, ink in STATUS_ORDER]
+    return distribution_bar(parts, width, total=stats.get('total') or 0)
+
+
+# Verdicts (couverture Jira, non-régression) : mêmes couleurs que les statuts de cas.
+VERDICT_COLORS = {
+    'validated': STATUS_ORDER[0][2:], 'passed': STATUS_ORDER[0][2:],
+    'in_progress': STATUS_ORDER[1][2:], 'pending': STATUS_ORDER[1][2:],
+    'blocked': STATUS_ORDER[2][2:],
+    'failed': STATUS_ORDER[3][2:], 'regression': STATUS_ORDER[3][2:],
+    'still_failing': (colors.HexColor('#f47230'), colors.white),
+    'not_run': STATUS_ORDER[4][2:], 'no_case': STATUS_ORDER[4][2:],
+}
+
+
+def verdict_bar(counts, labels, width):
+    """Répartition de verdicts {code: effectif} dans l'ordre de `labels` {code: libellé}."""
+    parts = [(label, counts.get(code, 0), *VERDICT_COLORS[code]) for code, label in labels.items()]
+    return distribution_bar(parts, width, empty='Aucune donnée')
+
+
+def distribution_bar(parts, width, total=None, empty='Aucun cas de test'):
+    """Barre segmentée générique : parts = [(libellé, effectif, couleur, couleur du texte)]."""
+    parts = [(None, label, fill, ink, count) for label, count, fill, ink in parts if count]
+    total = total if total is not None else sum(p[4] for p in parts)
     height, bar_h, gap = 46, 18, 1.5
     drawing = Drawing(width, height)
     if not total or not parts:
-        drawing.add(_text(0, height / 2, 'Aucun cas de test', color=INK_MUTED))
+        drawing.add(_text(0, height / 2, empty, color=INK_MUTED))
         return drawing
     usable = width - gap * (len(parts) - 1)
     x, y = 0, height - bar_h

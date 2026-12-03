@@ -22,6 +22,10 @@ urlpatterns = [
          views.SprintCaseListCreateView.as_view(), name='sprint-ticket-list'),
     path('teams/<slug:slug>/projects/<slug:project_slug>/sprints/<uuid:sprint_id>/tickets/<uuid:ticket_id>/',
          views.SprintCaseDetailView.as_view(), name='sprint-ticket-detail'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/sprints/<uuid:sprint_id>/tickets/<uuid:ticket_id>/labels/',
+         views.SprintCaseLabelView.as_view(), name='sprint-case-labels'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/sprints/<uuid:sprint_id>/tickets/<uuid:ticket_id>/labels/<uuid:label_id>/',
+         views.SprintCaseLabelView.as_view(), name='sprint-case-label-detail'),
     path('teams/<slug:slug>/projects/<slug:project_slug>/sprints/<uuid:sprint_id>/tickets/<uuid:ticket_id>/comments/',
          views.SprintCaseCommentListCreateView.as_view(), name='sprint-ticket-comments'),
 

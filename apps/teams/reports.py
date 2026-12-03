@@ -276,8 +276,7 @@ def _action_plan(narrative):
                      _p(i['observed'] or (f'{i["comment"]} ({i["comment_author"]})' if i['comment'] else 'Non renseigné'),
                         'cell', limit=220),
                      _p(', '.join(i['testers']) or 'À attribuer', 'cell'),
-                     _p(i['action'] + (f' — {", ".join(d["ticket_number"] for d in i["defects"])}' if i['defects'] else ''),
-                        'cell')] for i in items],
+                     _p(_action_text(i), 'cell')] for i in items],
                    [2, 4, 1.7, 5, 2.4, 2.3]),
         ]
     if owners:
@@ -287,6 +286,12 @@ def _action_plan(narrative):
                    [[_p(o['owner'], 'cell', bold=True), _p(o['actions'], 'cell')] for o in owners], [4.2, 13.2]),
         ]
     return story
+
+
+def _action_text(item):
+    """Action attendue, suivie des anomalies concernées qu'elle ne cite pas déjà."""
+    extra = [d['ticket_number'] for d in item['defects'] if d['ticket_number'] not in item['action']]
+    return item['action'] + (f' — {", ".join(extra)}' if extra else '')
 
 
 def _conclusion(narrative):
@@ -299,6 +304,109 @@ def _conclusion(narrative):
         _kpis([('Niveau de satisfaction', level['label'], color)]),
         Spacer(1, 6),
         KeepTogether([_p('Recommandations', 'h3'), *_bullets(narrative['recommendations'], numbered=True)]),
+    ]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Traçabilité : environnements, couverture Jira, non-régression
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _verdict(code, label):
+    return _p(label, 'cell', color=charts.VERDICT_COLORS[code][0], bold=True)
+
+
+def _sprints_label(defect):
+    linked = defect.get('linked_sprints') or []
+    base = defect['sprint_name'] or '—'
+    return base + (f'\nSuivie : {", ".join(linked)}' if linked else '')
+
+
+def _environments_section(env):
+    if not env['rows']:
+        return []
+    return [
+        _p('Environnements de test', 'h2'),
+        _p(f'Environnements sur lesquels la campagne est conduite. Espace documentaire du projet : '
+           f'{env["folders"]} dossier(s), {env["documents"]} document(s) (guides utilisateurs, spécifications…).',
+           'muted'),
+        Spacer(1, 4),
+        _table(['Environnement', 'URL', 'Documents'],
+               [[_p(r['name'], 'cell', bold=True), _p(r['url'], 'cell', color=BLUE), r['documents']]
+                for r in env['rows']], [5, 10.5, 1.9]),
+    ]
+
+
+def _traceability_kpis(coverage, nr):
+    cov, summary = coverage['summary'], nr['summary']
+    if not cov['tickets'] and not summary['total']:
+        return []
+    return [Spacer(1, 4), _kpis([
+        ('Tickets Jira couverts', cov['tickets'], INK),
+        ('Tickets validés', cov['validated'], GREEN),
+        ('Tickets en échec', cov['failed'], RED),
+        ('Vérifications de non-régression', summary['total'], BLUE),
+        ('Non-régressions validées', summary['passed'], GREEN),
+        ('Régressions constatées', summary['regression'], RED),
+    ])]
+
+
+def _coverage_section(coverage):
+    from apps.qamanagement.analytics import COVERAGE_LABELS
+    rows, summary = coverage['rows'], coverage['summary']
+    if not rows:
+        return []
+    order = {code: COVERAGE_LABELS[code] for code in ('validated', 'in_progress', 'blocked', 'failed', 'not_run')}
+    story = [
+        _p(f'Couverture des tickets Jira ({summary["tickets"]})', 'h2'),
+        _p('Chaque ticket (user story) est couvert par un ou plusieurs cas de test : cas nominal, cas d\'échec, '
+           'cas limite… Le ticket n\'est validé que lorsque tous ses cas sont passés.', 'muted'),
+        Spacer(1, 4),
+        charts.verdict_bar({code: summary[code] for code in order}, order, WIDTH),
+        Spacer(1, 4),
+        _table(['Ticket', 'Cas', 'Types de cas', 'Passés', 'Échoués', 'Autres', 'Anomalies', 'Verdict'],
+               [[_p(r['jira_ticket'], 'cell', bold=True),
+                 _p(', '.join(f'CAS-{n:03d}' for n in r['case_numbers']), 'cell', limit=90),
+                 _p(', '.join(f'{label} ({count})' for label, count in r['case_types'].items()), 'cell'),
+                 r['stats']['passed'], r['stats']['failed'],
+                 r['stats']['total'] - r['stats']['passed'] - r['stats']['failed'],
+                 _p(', '.join(r['active_defects']) or ('Corrigées' if r['defects'] else '—'), 'cell'),
+                 _verdict(r['verdict'], r['verdict_label'])] for r in rows],
+               [2.2, 3.4, 3.8, 1.3, 1.5, 1.3, 2.4, 1.9]),
+    ]
+    notes = []
+    if summary['single_case']:
+        notes.append(f'{summary["single_case"]} ticket(s) couvert(s) par un seul cas : scénarios d\'échec et '
+                     'cas limites à prévoir.')
+    if summary['cases_without_jira']:
+        notes.append(f'{summary["cases_without_jira"]} cas sans ticket Jira (non tracés).')
+    if notes:
+        story += [Spacer(1, 3), _p('  |  '.join(notes), 'muted')]
+    return story
+
+
+def _non_regression_section(nr):
+    from apps.qamanagement.traceability import VERIFICATION_LABELS
+    rows, summary = nr['rows'], nr['summary']
+    if not rows:
+        return []
+    order = {code: VERIFICATION_LABELS[code] for code in ('passed', 'pending', 'blocked', 'still_failing', 'regression')}
+    return [
+        _p(f'Suivi de non-régression des anomalies ({summary["defects"]})', 'h2'),
+        _p('Anomalies signalées dans un sprint antérieur et vérifiées dans un sprint suivant par les cas de test '
+           'du même ticket Jira (nominal, échec, limite…).', 'muted'),
+        Spacer(1, 4),
+        _kpis([('Validées', summary['passed'], GREEN), ('À vérifier', summary['pending'], BLUE),
+               ('Bloquées', summary['blocked'], AMBER), ('Toujours en échec', summary['still_failing'], AMBER),
+               ('Régressions constatées', summary['regression'], RED)]),
+        Spacer(1, 4),
+        charts.verdict_bar({code: summary[code] for code in order}, order, WIDTH),
+        Spacer(1, 4),
+        _table(['Anomalie', 'Tickets Jira', 'Détectée dans', 'Vérifiée dans', 'Cas rejoués', 'Verdict'],
+               [[_p(f'{r["ticket_number"]} — {r["title"]}\n{r["severity_label"]} · {r["status_label"]}', 'cell', limit=140),
+                 ', '.join(r['jira_tickets']) or '—', r['detection_sprint'], r['sprint_name'],
+                 _p(', '.join(f'CAS-{c["case_number"]:03d} ({c["status"]})' for c in r['cases']), 'cell', limit=200),
+                 _verdict(r['verification'], r['verification_label'])] for r in rows],
+               [4.6, 2.2, 2.4, 2.4, 4, 2.2]),
     ]
 
 
@@ -355,11 +463,13 @@ def generate_project_report(project, sprints, generated_by) -> bytes:
     narrative = data['narrative']
     story = _heading(titles[scope['type']], f'{project.name} — {scope["label"]}', meta)
     story += _introduction(narrative)
+    story += _environments_section(data['environments'])
     story += [
         _p('Synthèse', 'h2'),
         _kpis([('Cas de test', stats['total'], INK), ('Passés', stats['passed'], GREEN),
                ('Échoués', stats['failed'], RED), ('Bloqués', stats['blocked'], AMBER),
                ('Anomalies actives', defects['active'], RED), ('Régressions', perf['regressed_cases'], AMBER)]),
+        *_traceability_kpis(data['jira_coverage'], data['non_regression']),
         Spacer(1, 8),
     ]
     if stats['total']:
@@ -399,18 +509,23 @@ def generate_project_report(project, sprints, generated_by) -> bytes:
         if chart:
             story += [KeepTogether([_p('Réussite et avancement par sprint', 'h3'), chart])]
 
+    story += _coverage_section(data['jira_coverage'])
+
     story.append(_p(f'Anomalies ({defects["total"]})', 'h2'))
     story.append(_kpis([('Ouvertes', defects['open'] + defects['reopened'], RED), ('En cours', defects['in_progress'], AMBER),
                         ('Résolues', defects['resolved'], SKY), ('Fermées', defects['closed'], SLATE),
                         ('Critiques', defects['critical'], RED), ('Majeures', defects['major'], AMBER)]))
     story.append(Spacer(1, 6))
     story.append(_table(
-        ['Ticket', 'Anomalie', 'Cas', 'Sprint', 'Sévérité', 'Statut', 'Assignée à'],
+        ['Ticket', 'Anomalie', 'Cas / Jira', 'Sprint(s)', 'Sévérité', 'Statut', 'Assignée à'],
         [[d['ticket_number'], _p(('[Régression] ' if d['is_regression'] else '') + d['title'], 'cell', limit=140),
-          ', '.join(f'CAS-{n:03d}' for n in d['case_numbers']), d['sprint_name'],
+          _p(', '.join(f'CAS-{n:03d}' for n in d['case_numbers'])
+             + (('\n' + ', '.join(d['jira_tickets'])) if d.get('jira_tickets') else ''), 'cell'),
+          _p(_sprints_label(d), 'cell'),
           _p(d['severity_label'], 'cell', color=SEVERITY_COLORS[d['severity']], bold=True),
           d['status_label'], d['assigned_to']] for d in data['defects']],
-        [2.5, 4.2, 1.8, 3, 1.7, 1.7, 2.1], empty='Aucune anomalie'))
+        [2.4, 4, 2.2, 3, 1.6, 1.6, 2], empty='Aucune anomalie'))
+    story += _non_regression_section(data['non_regression'])
 
     story.append(_p(f'Régressions ({len(data["regressions"])})', 'h2'))
     story.append(_table(
@@ -419,6 +534,10 @@ def generate_project_report(project, sprints, generated_by) -> bytes:
           _fr_date(r['last_detected_at']), r['occurrences'], _status(r['current_status']),
           ', '.join(d['ticket_number'] for d in r['defects'])] for r in data['regressions']],
         [1.8, 4.2, 3, 2, 1, 2, 2.8], empty='Aucune régression détectée'))
+    if data['non_regression']['summary']['regression']:
+        story.append(_p('Les correctifs mis en défaut lors des vérifications de non-régression sont détaillés dans '
+                        '« Suivi de non-régression des anomalies » et comptés dans les régressions de la synthèse.',
+                        'muted'))
 
     story.append(_p('Répartition par membre', 'h2'))
     story.append(_table(
@@ -429,10 +548,11 @@ def generate_project_report(project, sprints, generated_by) -> bytes:
 
     story.append(_p(f'Cas de test ({len(data["cases"])})', 'h2'))
     story.append(_table(
-        ['Cas', 'Intitulé', 'Statut', 'Auto.', 'Jira', 'Anomalies'],
-        [[f'CAS-{c["case_number"]:03d}', _p(c['title'], 'cell', limit=160), _status(c['status']),
-          'Oui' if c['is_automated'] else 'Non', c['jira_ticket'], ', '.join(c['defects'])] for c in data['cases']],
-        [1.8, 7, 1.9, 1.2, 2, 2.8], empty='Aucun cas de test'))
+        ['Cas', 'Intitulé', 'Type', 'Statut', 'Auto.', 'Jira', 'Anomalies'],
+        [[f'CAS-{c["case_number"]:03d}', _p(c['title'], 'cell', limit=160), _p(c.get('case_type') or '—', 'cell'),
+          _status(c['status']), 'Oui' if c['is_automated'] else 'Non', c['jira_ticket'], ', '.join(c['defects'])]
+         for c in data['cases']],
+        [1.8, 5.8, 1.9, 1.8, 1.1, 2, 2.6], empty='Aucun cas de test'))
 
     story += _conclusion(narrative)
     return _render(f'{titles[scope["type"]]} — {project.name}', story)
@@ -548,6 +668,17 @@ def _project_section(project, report):
     ]
     if stats['total']:
         story.append(_status_bar(stats))
+    cov, nr = report['jira_coverage']['summary'], report['non_regression']['summary']
+    trace = []
+    if cov['tickets']:
+        trace.append(f'Tickets Jira validés : {cov["validated"]} / {cov["tickets"]}')
+    if nr['total']:
+        trace.append(f'Non-régression : {nr["passed"]} validée(s), {nr["regression"]} régression(s) constatée(s), '
+                     f'{nr["pending"] + nr["blocked"]} à vérifier')
+    if report['environments']['rows']:
+        trace.append('Environnement(s) : ' + ', '.join(r['name'] for r in report['environments']['rows']))
+    if trace:
+        story.append(_p('  |  '.join(trace), 'muted'))
     story += [_p('Ce qui a été réalisé', 'h3'), *_bullets(narrative['key_points'])]
     if report['sprints']:
         story += [

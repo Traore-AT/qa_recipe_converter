@@ -305,7 +305,7 @@ def import_issue(config, issue):
         return None
     with transaction.atomic():
         defect, created = Defect.objects.get_or_create(jira_key=key, defaults={
-            'project': config.project,
+            'project': config.project, 'origin': Defect.Origin.JIRA,
             'title': ' '.join((fields.get('summary') or key).split())[:300],
             'description': from_adf(fields.get('description')),
             'priority': PRIORITY_FROM_JIRA.get(((fields.get('priority') or {}).get('name') or '').lower(), 'medium'),
