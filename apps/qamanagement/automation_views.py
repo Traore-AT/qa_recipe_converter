@@ -200,17 +200,19 @@ class RegressionCampaignSerializer(serializers.Serializer):
     name = serializers.CharField(required=False, max_length=200)
     start_date = serializers.DateField(required=False)
     duration_days = serializers.IntegerField(default=7, min_value=1, max_value=365)
-    scope = serializers.ChoiceField(choices=['all', 'active'], default='all')
+    scope = serializers.ChoiceField(choices=list(campaigns.SCOPES), default='all')
     reset_status = serializers.BooleanField(default=True)
 
 
 class RegressionCampaignView(ProjectAPIView):
-    """Crée en un appel un sprint contenant tous les cas ayant déjà régressé."""
+    """
+    Crée en un appel un sprint de non-régression : cas ayant déjà régressé (`all`, `active`) ou cas des
+    tickets Jira dont une anomalie a été corrigée (`defects`).
+    """
 
     def get(self, request, **kwargs):
         project = self.project()
-        return Response({'all': campaigns.regression_cases(project).count(),
-                         'active': campaigns.regression_cases(project, 'active').count()})
+        return Response({scope: campaigns.regression_cases(project, scope).count() for scope in campaigns.SCOPES})
 
     @extend_schema(request=RegressionCampaignSerializer)
     def post(self, request, **kwargs):
@@ -222,7 +224,8 @@ class RegressionCampaignView(ProjectAPIView):
         start = data.get('start_date') or timezone.localdate()
         sprint_data = {
             'name': data.get('name') or f'Non-régression du {start:%d/%m/%Y}',
-            'goal': 'Rejouer les cas ayant déjà régressé.',
+            'goal': ('Vérifier les correctifs et la non-régression des tickets Jira corrigés.'
+                     if data['scope'] == 'defects' else 'Rejouer les cas ayant déjà régressé.'),
             'start_date': start, 'end_date': start + timedelta(days=data['duration_days']),
             'status': Sprint.Status.ACTIVE if start <= timezone.localdate() else Sprint.Status.PLANNED,
         }
@@ -404,7 +407,7 @@ class SprintCaseImportView(ProjectAPIView):
         from apps.core.word_import import WordImportError, read_word_document, uploaded_docx
         from apps.core.word_validation import WordFileValidationError, validate_word_upload
         from .services import resolve_assignee
-        from .sprint_import import SprintImportError, import_into_sprint, plan_rows
+        from .sprint_import import SprintImportError, import_into_sprint, is_duplicate, jira_summary, plan_rows
 
         project = self.project()
         _require_manage(request.user, project)
@@ -428,9 +431,10 @@ class SprintCaseImportView(ProjectAPIView):
 
         if dry_run:
             plan = plan_rows(project, rows)
-            duplicates = sum(1 for e in plan if e['duplicate_of'] or e['duplicate_row'])
+            duplicates = sum(1 for e in plan if is_duplicate(e))
             return Response({**analysis, 'rows': plan, 'new_cases': len(plan) - duplicates,
-                             'duplicates': duplicates, 'sprint': {'id': str(sprint.id), 'name': sprint.name}})
+                             'duplicates': duplicates, 'jira_summary': jira_summary(plan),
+                             'sprint': {'id': str(sprint.id), 'name': sprint.name}})
 
         members = []
         for user_id in dict.fromkeys(options.validated_data.get('user_ids') or []):
@@ -444,9 +448,11 @@ class SprintCaseImportView(ProjectAPIView):
             return _error(str(exc))
 
         imported, skipped = len(result['cases']), len(result['skipped'])
+        linked = result['linked_defects']
         self.log(project, 'sprint_cases_imported',
                  f'{imported} cas importé(s) dans le sprint « {sprint.name} » depuis {word_file.name}'
-                 + (f' ({skipped} doublon(s) ignoré(s))' if skipped else ''),
+                 + (f' ({skipped} doublon(s) ignoré(s))' if skipped else '')
+                 + (f' — {len(linked)} anomalie(s) du même ticket Jira à vérifier en non-régression' if linked else ''),
                  metadata={'job_id': str(result['job'].id), 'sprint_id': str(sprint.id)},
                  target_users=[pm.user for pm in members])
         if members:
@@ -463,4 +469,16 @@ class SprintCaseImportView(ProjectAPIView):
             'assignment_ids': [str(a.id) for a in result['assignments']],
             'case_numbers': [c.case_number for c in result['cases']],
             'distribution': result['distribution'],
+            'linked_defects': linked,
         }, status=status.HTTP_201_CREATED)
+
+
+class DefectSprintSyncView(ProjectAPIView):
+    """Recalcule les sprints de toutes les anomalies du projet (rattrapage après modifications en masse)."""
+
+    def post(self, request, **kwargs):
+        from . import traceability
+        project = self.project()
+        _require_manage(request.user, project)
+        count = traceability.sync_project(project)
+        return Response({'defects': count})

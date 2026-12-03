@@ -51,8 +51,22 @@ def carry_over(source, target, user, case_ids=None, include_failed=False, close_
     return {'created': len(moved), 'skipped': sorted(set(skipped) - {a.use_case.case_number for a in created})}
 
 
+SCOPES = {
+    'all': 'Cas ayant déjà régressé',
+    'active': 'Cas ayant régressé et encore en échec',
+    'defects': "Cas des tickets Jira d'anomalies corrigées (vérification des correctifs)",
+}
+
+
 def regression_cases(project, scope='all'):
-    """Cas ayant déjà régressé ; scope='active' : seulement ceux encore en échec."""
+    """
+    Cas à rejouer : ceux ayant déjà régressé (scope='active' : encore en échec), ou scope='defects' :
+    tous les cas — nominal, échec, limite… — des tickets Jira portant une anomalie résolue/fermée.
+    """
+    if scope == 'defects':
+        from .traceability import regression_cases_for_defects
+        ids = regression_cases_for_defects(project)
+        return ExtractedUseCase.objects.filter(project=project, id__in=ids).order_by('case_number')
     ids = UseCaseExecution.objects.filter(project=project, is_regression=True).values('use_case_id')
     flagged = Q(defects__is_regression=True) | Q(related_defects__is_regression=True)
     cases = ExtractedUseCase.objects.filter(project=project).filter(Q(id__in=ids) | flagged).distinct()
@@ -64,7 +78,8 @@ def regression_cases(project, scope='all'):
 def create_regression_campaign(project, user, sprint_data, scope='all', reset_status=True):
     cases = list(regression_cases(project, scope))
     if not cases:
-        raise CampaignError("Aucun cas en régression : la campagne n'aurait rien à rejouer.")
+        raise CampaignError("Aucun cas à rejouer : la campagne n'aurait rien à tester." if scope == 'defects'
+                            else "Aucun cas en régression : la campagne n'aurait rien à rejouer.")
     with transaction.atomic():
         sprint = Sprint.objects.create(project=project, created_by=user, kind=Sprint.Kind.REGRESSION, **sprint_data)
         team_ids = set(TeamMember.objects.filter(team=project.team).exclude(role='viewer').values_list('user_id', flat=True))

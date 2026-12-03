@@ -25,7 +25,7 @@ from .services import (
     assign_cases, assignable_members, cases_planned_elsewhere, record_defect_changes, resolve_assignee,
     snapshot_defect,
 )
-from . import analytics, jira
+from . import analytics, jira, traceability
 from .notifications import alert_if_critical
 from .serializers import (
     SprintSerializer, SprintCreateSerializer,
@@ -201,11 +201,12 @@ class SprintBoardView(APIView):
             'Échoué': [],
             'Bloqué': [],
         }
+        context = {'request': request}  # partagé : les anomalies à re-tester sont calculées une fois
         for a in assignments:
             status_key = a.effective_status
             if status_key not in columns:
                 status_key = 'À tester'
-            columns[status_key].append(UseCaseAssignmentSerializer(a, context={'request': request}).data)
+            columns[status_key].append(UseCaseAssignmentSerializer(a, context=context).data)
         return Response({
             'sprint': SprintSerializer(sprint, context={'request': request}).data,
             'columns': columns,
@@ -612,7 +613,7 @@ class UseCaseCommentListCreateView(APIView):
 def _defects(project):
     return Defect.objects.filter(project=project).select_related(
         'reported_by', 'assigned_to', 'use_case', 'sprint', 'regression_of',
-    ).prefetch_related('related_use_cases', 'comments')
+    ).prefetch_related('related_use_cases', 'comments', 'sprint_links__sprint')
 
 
 def _flag(value):
@@ -629,7 +630,15 @@ def _filter_defects(defects, params):
     if params.get('sprint') == 'none':
         defects = defects.filter(sprint__isnull=True)
     elif params.get('sprint'):
-        defects = defects.filter(sprint_id=_uuid_or_400(params['sprint'], 'sprint'))
+        # Une anomalie appartient à son sprint de détection et aux sprints qui lui sont rattachés
+        # (même ticket Jira, rattachement manuel) ; `sprint_scope=detection` : le seul sprint de détection.
+        sprint_id = _uuid_or_400(params['sprint'], 'sprint')
+        if params.get('sprint_scope') == 'detection':
+            defects = defects.filter(sprint_id=sprint_id)
+        else:
+            defects = defects.filter(Q(sprint_id=sprint_id) | Q(sprint_links__sprint_id=sprint_id)).distinct()
+    if params.get('jira'):
+        defects = traceability.filter_defects_by_keys(defects, traceability.keys_of(params['jira']))
     if params.get('use_case'):
         case_id = _uuid_or_400(params['use_case'], 'use_case')
         defects = defects.filter(Q(use_case_id=case_id) | Q(related_use_cases=case_id)).distinct()
@@ -677,10 +686,13 @@ class DefectListCreateView(APIView):
                 and case.status == ExtractedUseCase.UCStatus.FAILED)
         with transaction.atomic():
             new_status = s.validated_data.pop('status', Defect.Status.OPEN)
+            manual_sprints = s.validated_data.pop('linked_sprint_ids', None)
             defect = s.save(project=project, reported_by=request.user, **extra)
             if new_status != defect.status:
                 defect.apply_status(new_status)
                 defect.save()
+            if manual_sprints is not None:
+                traceability.set_manual_links(defect, manual_sprints)
         _log_activity(project, team, request.user, 'defect_created',
                       f'{"Régression" if defect.is_regression else "Anomalie"} signalée : '
                       f'{defect.title} ({defect.get_severity_display()})',
@@ -716,9 +728,12 @@ class DefectDetailView(APIView):
         old_status, old_label, old_assignee = defect.status, defect.get_status_display(), defect.assigned_to_id
         with transaction.atomic():
             new_status = s.validated_data.pop('status', None)
+            manual_sprints = s.validated_data.pop('linked_sprint_ids', None)
             if new_status and new_status != defect.status:
                 defect.apply_status(new_status)
             s.save()
+            if manual_sprints is not None:
+                traceability.set_manual_links(defect, manual_sprints)
             record_defect_changes(defect, before, request.user)
 
         if old_status != defect.status:
@@ -785,6 +800,24 @@ class DefectStatsView(APIView):
         team, project = _get_team_and_project(slug, project_slug, request.user)
         sprints = _sprints_param(request, project)
         return Response(analytics.defect_stats(analytics.scope_defects(project, sprints)))
+
+
+class DefectTraceabilityView(APIView):
+    """Sprints d'une anomalie, cas du même ticket Jira dans chacun et verdict de non-régression."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, slug, project_slug, defect_id):
+        _, _, defect = DefectDetailView()._get_defect(slug, project_slug, defect_id, request.user)
+        return Response(traceability.defect_traceability(defect))
+
+
+class SprintNonRegressionView(APIView):
+    """Anomalies à vérifier dans un sprint (détectées ailleurs sur les mêmes tickets Jira, ou ici)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, slug, project_slug, sprint_id):
+        _, _, sprint = SprintDetailView()._get_sprint(slug, project_slug, sprint_id, request.user)
+        return Response(traceability.sprint_watch(sprint))
 
 
 class RegressionListView(APIView):

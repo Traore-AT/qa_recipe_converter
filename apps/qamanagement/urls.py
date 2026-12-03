@@ -1,5 +1,5 @@
 from django.urls import path
-from . import automation_views, views
+from . import automation_views, folder_views, views
 
 app_name = 'qamanagement'
 
@@ -99,8 +99,26 @@ urlpatterns = [
          views.DefectCommentListCreateView.as_view(), name='defect-comments'),
     path('teams/<slug:slug>/projects/<slug:project_slug>/defects/<uuid:defect_id>/history/',
          views.DefectHistoryView.as_view(), name='defect-history'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/defects/<uuid:defect_id>/traceability/',
+         views.DefectTraceabilityView.as_view(), name='defect-traceability'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/sprints/<uuid:sprint_id>/non-regression/',
+         views.SprintNonRegressionView.as_view(), name='sprint-non-regression'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/defects/sync-sprints/',
+         automation_views.DefectSprintSyncView.as_view(), name='defect-sprint-sync'),
     path('teams/<slug:slug>/projects/<slug:project_slug>/defects/stats/',
          views.DefectStatsView.as_view(), name='defect-stats'),
+
+    # ── Espace documentaire (environnements de test, guides utilisateurs) ───
+    path('teams/<slug:slug>/projects/<slug:project_slug>/folders/',
+         folder_views.ProjectFolderListCreateView.as_view(), name='folder-list'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/folders/<uuid:folder_id>/',
+         folder_views.ProjectFolderDetailView.as_view(), name='folder-detail'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/folders/<uuid:folder_id>/documents/',
+         folder_views.FolderDocumentUploadView.as_view(), name='folder-document-upload'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/documents/<uuid:document_id>/',
+         folder_views.ProjectDocumentDetailView.as_view(), name='document-detail'),
+    path('teams/<slug:slug>/projects/<slug:project_slug>/documents/<uuid:document_id>/download/',
+         folder_views.ProjectDocumentDownloadView.as_view(), name='document-download'),
 
     # ── Weekly Reports ───────────────────────────────────────────────────────
     path('teams/<slug:slug>/weekly-reports/',

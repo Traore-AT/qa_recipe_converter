@@ -1,7 +1,7 @@
 from django.contrib import admin
 from .models import (
-    Sprint, UseCaseAssignment, UseCaseExecution, Defect, DefectComment, WeeklyReport, ActivityLog,
-    UseCaseComment, UseCaseScreenshot, ProjectQASettings,
+    Sprint, UseCaseAssignment, UseCaseExecution, Defect, DefectComment, DefectSprintLink, WeeklyReport, ActivityLog,
+    UseCaseComment, UseCaseScreenshot, ProjectQASettings, ProjectFolder, ProjectDocument,
 )
 
 
@@ -19,11 +19,19 @@ class UseCaseAssignmentAdmin(admin.ModelAdmin):
     search_fields = ['assigned_to__user__username', 'use_case__description']
 
 
+class DefectSprintLinkInline(admin.TabularInline):
+    model = DefectSprintLink
+    extra = 0
+    fields = ['sprint', 'source', 'jira_keys', 'created_at']
+    readonly_fields = ['created_at']
+
+
 @admin.register(Defect)
 class DefectAdmin(admin.ModelAdmin):
     list_display = ['title', 'severity', 'priority', 'status', 'project', 'reported_by', 'created_at']
     list_filter = ['status', 'severity', 'priority']
     search_fields = ['title', 'description']
+    inlines = [DefectSprintLinkInline]
 
 
 @admin.register(ProjectQASettings)
@@ -69,3 +77,17 @@ class UseCaseScreenshotAdmin(admin.ModelAdmin):
     list_display = ['assignment', 'uploaded_by', 'uploaded_at', 'caption']
     list_filter = ['uploaded_at']
     search_fields = ['caption']
+
+
+class ProjectDocumentInline(admin.TabularInline):
+    model = ProjectDocument
+    extra = 0
+    fields = ['original_name', 'size', 'uploaded_by', 'uploaded_at']
+    readonly_fields = ['size', 'uploaded_by', 'uploaded_at']
+
+
+@admin.register(ProjectFolder)
+class ProjectFolderAdmin(admin.ModelAdmin):
+    list_display = ['name', 'project', 'parent', 'environment_url', 'created_by', 'created_at']
+    search_fields = ['name', 'project__name', 'environment_url']
+    inlines = [ProjectDocumentInline]

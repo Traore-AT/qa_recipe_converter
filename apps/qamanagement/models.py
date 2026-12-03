@@ -174,6 +174,10 @@ class Defect(models.Model):
     jira_sync_error     = models.CharField(max_length=500, blank=True, default='')
     environment         = models.CharField(max_length=200, blank=True, help_text='Navigateur, OS, version…')
     attachment          = models.FileField(upload_to='defects/', blank=True, null=True)
+    # Sprints concernés : sprint de détection, sprints contenant un cas du même ticket Jira
+    # (tests de non-régression) et rattachements manuels. `sprint` reste le sprint de détection.
+    sprints             = models.ManyToManyField(Sprint, through='DefectSprintLink', blank=True,
+                                                 related_name='linked_defects')
     created_at          = models.DateTimeField(auto_now_add=True)
     updated_at          = models.DateTimeField(auto_now=True)
 
@@ -209,6 +213,38 @@ class Defect(models.Model):
             self.resolved_at = self.resolved_at or now
             self.closed_at = (self.closed_at or now) if new_status == self.Status.CLOSED else None
         self.status = new_status
+
+
+class DefectSprintLink(models.Model):
+    """
+    Rattachement d'une anomalie à un sprint du projet.
+
+    Une anomalie appartient à un ou plusieurs sprints : celui où elle a été détectée, ceux qui
+    contiennent un cas de test du même ticket Jira (le correctif y est vérifié et la non-régression
+    contrôlée) et ceux choisis explicitement. Le résultat de la vérification n'est pas stocké : il est
+    déduit du statut, dans ce sprint, des cas partageant le ticket Jira (voir `traceability`).
+    """
+    class Source(models.TextChoices):
+        DETECTION = 'detection', 'Sprint de détection'
+        JIRA      = 'jira',      'Même ticket Jira'
+        MANUAL    = 'manual',    'Rattachement manuel'
+
+    id         = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    defect     = models.ForeignKey(Defect, on_delete=models.CASCADE, related_name='sprint_links')
+    sprint     = models.ForeignKey(Sprint, on_delete=models.CASCADE, related_name='defect_links')
+    source     = models.CharField(max_length=10, choices=Source.choices, default=Source.JIRA)
+    jira_keys  = models.CharField(max_length=200, blank=True, default='',
+                                  help_text='Tickets Jira communs ayant motivé le rattachement')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['sprint__start_date', 'created_at']
+        constraints = [models.UniqueConstraint(fields=['defect', 'sprint'], name='uniq_defect_sprint_link')]
+        verbose_name = 'Sprint concerné par une anomalie'
+        verbose_name_plural = 'Sprints concernés par des anomalies'
+
+    def __str__(self):
+        return f'{self.defect.ticket_number} ↔ {self.sprint.name} ({self.get_source_display()})'
 
 
 class DefectComment(models.Model):
@@ -372,3 +408,81 @@ class UseCaseScreenshot(models.Model):
 
     def __str__(self):
         return f'Screenshot for {self.assignment} — {self.uploaded_at:%d/%m/%Y %H:%M}'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Espace documentaire du projet : environnements de test et guides utilisateurs
+# ─────────────────────────────────────────────────────────────────────────────
+
+class ProjectFolder(models.Model):
+    """
+    Dossier du projet. Un dossier racine décrit typiquement un environnement de test (son URL est
+    copiable en un clic) ; ses sous-dossiers rangent les documents (guides utilisateurs, specs…).
+    """
+    MAX_DEPTH = 5  # dossier racine = profondeur 1
+
+    id              = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project         = models.ForeignKey('teams.Project', on_delete=models.CASCADE, related_name='folders')
+    parent          = models.ForeignKey('self', on_delete=models.CASCADE, null=True, blank=True,
+                                        related_name='children')
+    name            = models.CharField(max_length=120)
+    description     = models.TextField(blank=True)
+    environment_url = models.URLField(max_length=500, blank=True, default='',
+                                      help_text="URL de l'environnement de test (recette, préproduction…)")
+    created_by      = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='created_folders')
+    created_at      = models.DateTimeField(auto_now_add=True)
+    updated_at      = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(fields=['project', 'name'], condition=models.Q(parent__isnull=True),
+                                    name='uniq_root_folder_name'),
+            models.UniqueConstraint(fields=['parent', 'name'], condition=models.Q(parent__isnull=False),
+                                    name='uniq_subfolder_name'),
+        ]
+        verbose_name = 'Dossier de projet'
+        verbose_name_plural = 'Dossiers de projet'
+
+    def __str__(self):
+        return '/'.join(f.name for f in self.ancestors(include_self=True))
+
+    def ancestors(self, include_self=False):
+        """Du dossier racine jusqu'au parent (et soi-même si demandé)."""
+        chain, node = [], (self if include_self else self.parent)
+        while node is not None:
+            chain.append(node)
+            node = node.parent
+        return chain[::-1]
+
+    @property
+    def depth(self):
+        return len(self.ancestors(include_self=True))
+
+
+def project_document_path(instance, filename):
+    """Chemin de stockage neutre : le nom d'origine est conservé en base, jamais dans le chemin."""
+    import os
+    ext = os.path.splitext(filename)[1].lower()[:16]
+    return f'project_docs/{instance.folder.project_id}/{uuid.uuid4().hex}{ext}'
+
+
+class ProjectDocument(models.Model):
+    """Document de tout type déposé dans un dossier du projet (guide utilisateur, spécification…)."""
+    id            = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    folder        = models.ForeignKey(ProjectFolder, on_delete=models.CASCADE, related_name='documents')
+    file          = models.FileField(upload_to=project_document_path, max_length=255)
+    original_name = models.CharField(max_length=255)
+    size          = models.BigIntegerField(default=0)
+    content_type  = models.CharField(max_length=150, blank=True, default='')
+    description   = models.CharField(max_length=300, blank=True, default='')
+    uploaded_by   = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='project_documents')
+    uploaded_at   = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['original_name']
+        verbose_name = 'Document de projet'
+        verbose_name_plural = 'Documents de projet'
+
+    def __str__(self):
+        return self.original_name
